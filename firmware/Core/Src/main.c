@@ -21,7 +21,11 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "ring_buf.h"
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -44,14 +48,25 @@ TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim3;
 
 UART_HandleTypeDef huart2;
+DMA_HandleTypeDef hdma_usart2_rx;
+DMA_HandleTypeDef hdma_usart2_tx;
 
 /* USER CODE BEGIN PV */
 volatile uint32_t debug_counter = 0;
+#define DMA_RX_SIZE 1024U
+static uint8_t dma_rx_buf[DMA_RX_SIZE];
+static size_t dma_rx_tail = 0U;
+
+static uint8_t app_rx_storage[2048U];
+static ring_buf_t app_rx_rb;
+//static uint8_t tx_buf[256U];
+//uint8_t rx_byte = 0U;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_TIM3_Init(void);
@@ -61,7 +76,95 @@ static void MX_TIM3_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+typedef enum {
+    CMD_IDLE = 0,
+    CMD_READING,
+    CMD_DONE
+} cmd_state_t;
 
+typedef void (*cmd_fn_t)(const char *line);
+
+typedef struct {
+    const char *prefix;
+    size_t prefix_len;
+    cmd_fn_t handler;
+} cmd_t;
+
+static volatile uint32_t total_rx_bytes = 0U;
+static char uart_reply[128];
+
+static void uart_send_str(const char *s)
+{
+    HAL_UART_Transmit(&huart2, (const uint8_t *)s, (uint16_t)strlen(s), 100U);
+}
+
+static int parse_pwm(const char *s, int *out)
+{
+    if (s == NULL || out == NULL) return -1;
+    if (strncmp(s, "pwm ", 4U) != 0) return -2;
+
+    const char *num = s + 4;
+    if (*num == '\0' || *num == ' ' || *num == '\t') return -3;
+
+    char *end = NULL;
+    errno = 0;
+    long val = strtol(num, &end, 10);
+
+    if (end == num || *end != '\0' || errno == ERANGE) return -4;
+    if (val < 0 || val > 100) return -5;
+
+    *out = (int)val;
+    return 0;
+}
+
+static void cmd_help(const char *line)
+{
+    (void)line;
+    uart_send_str("Commands: help | led on | led off | pwm <0-100>\r\n");
+}
+
+static void cmd_led(const char *line)
+{
+    if (strcmp(line, "led on") == 0) {
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_SET);
+        uart_send_str("OK: LED ON\r\n");
+    } else if (strcmp(line, "led off") == 0) {
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
+        uart_send_str("OK: LED OFF\r\n");
+    } else {
+        uart_send_str("ERR: use 'led on' or 'led off'\r\n");
+    }
+}
+
+static void cmd_pwm(const char *line)
+{
+    int pct = 0;
+    if (parse_pwm(line, &pct) == 0) {
+        uint32_t ccr = (uint32_t)pct * 10U; /* ARR=999 -> ARR+1=1000 */
+        __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, ccr);
+        snprintf(uart_reply, sizeof(uart_reply), "OK: PWM %d%%\r\n", pct);
+        uart_send_str(uart_reply);
+    } else {
+        uart_send_str("ERR: use 'pwm <0-100>'\r\n");
+    }
+}
+
+static const cmd_t cmd_table[] = {
+    { "help", 4U, cmd_help },
+    { "led ", 4U, cmd_led  },
+    { "pwm ", 4U, cmd_pwm  },
+};
+
+static void dispatch_cmd(const char *line)
+{
+    for (size_t i = 0U; i < (sizeof(cmd_table) / sizeof(cmd_table[0])); i++) {
+        if (strncmp(line, cmd_table[i].prefix, cmd_table[i].prefix_len) == 0) {
+            cmd_table[i].handler(line);
+            return;
+        }
+    }
+    uart_send_str("ERR: unknown cmd (try 'help')\r\n");
+}
 /* USER CODE END 0 */
 
 /**
@@ -93,27 +196,86 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_USART2_UART_Init();
   MX_TIM2_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
   HAL_TIM_Base_Start_IT(&htim2);
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+  //HAL_UART_Receive_IT(&huart2, &rx_byte, 1U);
+  ring_buf_init(&app_rx_rb, app_rx_storage, sizeof(app_rx_storage));
+  HAL_UART_Receive_DMA(&huart2, dma_rx_buf, DMA_RX_SIZE);
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
+
   {
-	  for (uint32_t ccr = 0U; ccr <= 1000U; ccr += 10U)
+	  /*
+	  // 1. Ask DMA hardware where it is writing right now
+	  size_t dma_head = DMA_RX_SIZE - __HAL_DMA_GET_COUNTER(huart2.hdmarx);
+	  while (dma_rx_tail != dma_head)
 	  {
-	      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, ccr);
-	      HAL_Delay(15);
+	      (void)ring_buf_push(&app_rx_rb, dma_rx_buf[dma_rx_tail]);
+	      dma_rx_tail = (dma_rx_tail + 1U) % DMA_RX_SIZE;
 	  }
-	  for (uint32_t ccr = 1000U; ccr > 0U; ccr -= 10U)
+
+	  // 2. If TX DMA is idle, pop up to 256 bytes and send them back
+	  if (huart2.gState == HAL_UART_STATE_READY)
 	  {
-	      __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, ccr);
-	      HAL_Delay(15);
+	      size_t n = 0U;
+	      while (n < sizeof(tx_buf) && ring_buf_pop(&app_rx_rb, &tx_buf[n]))
+	      {
+	          n++;
+	      }
+	      if (n > 0U)
+	      {
+	          HAL_UART_Transmit_DMA(&huart2, tx_buf, (uint16_t)n);
+	      }
+	  }
+	  */
+	  //const uint8_t msg[] = "hello\r\n";
+	  //HAL_UART_Transmit(&huart2, msg, sizeof(msg) - 1U, 100U);
+	  //HAL_Delay(1000);
+
+	  static cmd_state_t state = CMD_IDLE;
+	  static char line_buf[64];
+	  static size_t line_len = 0U;
+
+	  /* 1. Drain DMA RX into ring buffer */
+	  size_t dma_head = DMA_RX_SIZE - __HAL_DMA_GET_COUNTER(huart2.hdmarx);
+	  while (dma_rx_tail != dma_head) {
+	      (void)ring_buf_push(&app_rx_rb, dma_rx_buf[dma_rx_tail]);
+	      dma_rx_tail = (dma_rx_tail + 1U) % DMA_RX_SIZE;
+	  }
+
+	  /* 2. Feed each byte into IDLE / READING / DONE state machine */
+	  uint8_t ch = 0U;
+	  while (ring_buf_pop(&app_rx_rb, &ch)) {
+	      total_rx_bytes++;
+
+	      if (state == CMD_IDLE) {
+	          if (ch != '\r' && ch != '\n') {
+	              line_len = 0U;
+	              line_buf[line_len++] = (char)ch;
+	              state = CMD_READING;
+	          }
+	      } else if (state == CMD_READING) {
+	          if (ch == '\r' || ch == '\n') {
+	              line_buf[line_len] = '\0'; /* Always null-terminate (STR31-C) */
+	              state = CMD_DONE;
+	          } else if (line_len < (sizeof(line_buf) - 1U)) {
+	              line_buf[line_len++] = (char)ch;
+	          }
+	      }
+
+	      if (state == CMD_DONE) {
+	          dispatch_cmd(line_buf);
+	          line_len = 0U;
+	          state = CMD_IDLE;
+	      }
 	  }
     /* USER CODE END WHILE */
 
@@ -296,6 +458,25 @@ static void MX_USART2_UART_Init(void)
 }
 
 /**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA1_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA1_Stream5_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Stream5_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Stream5_IRQn);
+  /* DMA1_Stream6_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Stream6_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Stream6_IRQn);
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -361,6 +542,17 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
         HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_7);
     }
 }
+
+/*
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == USART2)
+    {
+        HAL_UART_Transmit(&huart2, &rx_byte, 1U, 10U);
+        HAL_UART_Receive_IT(&huart2, &rx_byte, 1U);
+    }
+}
+*/
 /* USER CODE END 4 */
 
 /**

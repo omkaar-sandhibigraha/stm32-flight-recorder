@@ -64,3 +64,6 @@ Release/
 *.hex
 *.map
 *.list
+
+tests/test_ring_buf
+tests/test_parse_pwm
