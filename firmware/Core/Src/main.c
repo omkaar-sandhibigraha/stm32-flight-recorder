@@ -18,14 +18,15 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "fatfs.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "ring_buf.h"
-#include <errno.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
+#include "mpu6050.h"
+#include "bmp280.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -44,8 +45,13 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+I2C_HandleTypeDef hi2c1;
+
+SPI_HandleTypeDef hspi2;
+
 TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim3;
+TIM_HandleTypeDef htim5;
 
 UART_HandleTypeDef huart2;
 DMA_HandleTypeDef hdma_usart2_rx;
@@ -53,14 +59,32 @@ DMA_HandleTypeDef hdma_usart2_tx;
 
 /* USER CODE BEGIN PV */
 volatile uint32_t debug_counter = 0;
-#define DMA_RX_SIZE 1024U
-static uint8_t dma_rx_buf[DMA_RX_SIZE];
-static size_t dma_rx_tail = 0U;
 
-static uint8_t app_rx_storage[2048U];
-static ring_buf_t app_rx_rb;
-//static uint8_t tx_buf[256U];
-//uint8_t rx_byte = 0U;
+#define LOG_RB_SIZE   4096U
+#define SECTOR_SIZE   512U
+
+static uint8_t    log_rb_mem[LOG_RB_SIZE];
+static ring_buf_t log_rb;
+static uint8_t    sector_buf[SECTOR_SIZE];
+
+static FATFS fs;
+static FIL   log_file;
+static uint8_t sd_ok = 0U;
+static volatile uint8_t logging = 1U;
+
+static uint32_t cfg_rate_hz = 100U;
+static uint32_t imu_period_ms = 10U;
+static char     cfg_filename[16] = "LOG001.CSV";
+
+static volatile uint32_t tick_ms = 0U;
+static volatile uint8_t  imu_due = 0U;
+static volatile uint8_t  baro_due = 0U;
+static volatile uint8_t  sync_due = 0U;
+static uint32_t drop_count = 0U;
+static uint32_t last_mount_retry_ms = 0U;
+static uint32_t last_led_ms = 0U;
+static bmp280_data_t last_baro = {0};
+static uint8_t bmp_addr = 0x76U;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -70,27 +94,15 @@ static void MX_DMA_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_TIM3_Init(void);
+static void MX_I2C1_Init(void);
+static void MX_TIM5_Init(void);
+static void MX_SPI2_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-typedef enum {
-    CMD_IDLE = 0,
-    CMD_READING,
-    CMD_DONE
-} cmd_state_t;
-
-typedef void (*cmd_fn_t)(const char *line);
-
-typedef struct {
-    const char *prefix;
-    size_t prefix_len;
-    cmd_fn_t handler;
-} cmd_t;
-
-static volatile uint32_t total_rx_bytes = 0U;
 static char uart_reply[128];
 
 static void uart_send_str(const char *s)
@@ -98,72 +110,66 @@ static void uart_send_str(const char *s)
     HAL_UART_Transmit(&huart2, (const uint8_t *)s, (uint16_t)strlen(s), 100U);
 }
 
-static int parse_pwm(const char *s, int *out)
+static void i2c_scan(void)
 {
-    if (s == NULL || out == NULL) return -1;
-    if (strncmp(s, "pwm ", 4U) != 0) return -2;
-
-    const char *num = s + 4;
-    if (*num == '\0' || *num == ' ' || *num == '\t') return -3;
-
-    char *end = NULL;
-    errno = 0;
-    long val = strtol(num, &end, 10);
-
-    if (end == num || *end != '\0' || errno == ERANGE) return -4;
-    if (val < 0 || val > 100) return -5;
-
-    *out = (int)val;
-    return 0;
-}
-
-static void cmd_help(const char *line)
-{
-    (void)line;
-    uart_send_str("Commands: help | led on | led off | pwm <0-100>\r\n");
-}
-
-static void cmd_led(const char *line)
-{
-    if (strcmp(line, "led on") == 0) {
-        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_SET);
-        uart_send_str("OK: LED ON\r\n");
-    } else if (strcmp(line, "led off") == 0) {
-        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
-        uart_send_str("OK: LED OFF\r\n");
-    } else {
-        uart_send_str("ERR: use 'led on' or 'led off'\r\n");
-    }
-}
-
-static void cmd_pwm(const char *line)
-{
-    int pct = 0;
-    if (parse_pwm(line, &pct) == 0) {
-        uint32_t ccr = (uint32_t)pct * 10U; /* ARR=999 -> ARR+1=1000 */
-        __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, ccr);
-        snprintf(uart_reply, sizeof(uart_reply), "OK: PWM %d%%\r\n", pct);
-        uart_send_str(uart_reply);
-    } else {
-        uart_send_str("ERR: use 'pwm <0-100>'\r\n");
-    }
-}
-
-static const cmd_t cmd_table[] = {
-    { "help", 4U, cmd_help },
-    { "led ", 4U, cmd_led  },
-    { "pwm ", 4U, cmd_pwm  },
-};
-
-static void dispatch_cmd(const char *line)
-{
-    for (size_t i = 0U; i < (sizeof(cmd_table) / sizeof(cmd_table[0])); i++) {
-        if (strncmp(line, cmd_table[i].prefix, cmd_table[i].prefix_len) == 0) {
-            cmd_table[i].handler(line);
-            return;
+    char buf[48];
+    uart_send_str("Scanning I2C1...\r\n");
+    for (uint16_t addr = 1U; addr < 128U; addr++) {
+        if (HAL_I2C_IsDeviceReady(&hi2c1, (uint16_t)(addr << 1U), 2U, 10U) == HAL_OK) {
+            snprintf(buf, sizeof(buf), "  Found device at 0x%02X\r\n", addr);
+            uart_send_str(buf);
         }
     }
-    uart_send_str("ERR: unknown cmd (try 'help')\r\n");
+    uart_send_str("Scan done.\r\n");
+}
+
+static void load_config(void)
+{
+    FIL cfg;
+    char line[64];
+    if (f_open(&cfg, "CONFIG.TXT", FA_READ) != FR_OK) {
+        return; /* Keep defaults: 100 Hz, LOG001.CSV */
+    }
+    while (f_gets(line, (int)sizeof(line), &cfg) != NULL) {
+        unsigned int rate = 0U;
+        char name[16] = {0};
+        if (sscanf(line, "rate=%u", &rate) == 1 && rate >= 10U && rate <= 200U) {
+            cfg_rate_hz = rate;
+            imu_period_ms = 1000U / cfg_rate_hz;
+        } else if (sscanf(line, "file=%15s", name) == 1) {
+            strncpy(cfg_filename, name, sizeof(cfg_filename) - 1U);
+            cfg_filename[sizeof(cfg_filename) - 1U] = '\0';
+        }
+    }
+    (void)f_close(&cfg);
+}
+
+static uint8_t sd_mount_and_open(void)
+{
+    (void)f_mount(NULL, "", 0U);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_SET);
+    (void)HAL_SPI_DeInit(&hspi2);
+    (void)HAL_SPI_Init(&hspi2);
+    HAL_Delay(500U); /* Let newly inserted SD card power settle */
+
+    FRESULT fr = f_mount(&fs, "", 1U);
+    snprintf(uart_reply, sizeof(uart_reply), "f_mount = %d\r\n", (int)fr);
+    uart_send_str(uart_reply);
+    if (fr != FR_OK) return 0U;
+
+    load_config();
+    fr = f_open(&log_file, cfg_filename, FA_OPEN_APPEND | FA_WRITE);
+    snprintf(uart_reply, sizeof(uart_reply), "f_open = %d\r\n", (int)fr);
+    uart_send_str(uart_reply);
+    if (fr != FR_OK) return 0U;
+
+    if (f_size(&log_file) == 0U) {
+        const char *hdr = "ms,ax,ay,az,gx,gy,gz,pressure,temperature,altitude,flags\r\n";
+        UINT bw = 0U;
+        (void)f_write(&log_file, hdr, (UINT)strlen(hdr), &bw);
+        (void)f_sync(&log_file);
+    }
+    return 1U;
 }
 /* USER CODE END 0 */
 
@@ -200,83 +206,101 @@ int main(void)
   MX_USART2_UART_Init();
   MX_TIM2_Init();
   MX_TIM3_Init();
+  MX_I2C1_Init();
+  MX_TIM5_Init();
+  MX_FATFS_Init();
+  MX_SPI2_Init();
   /* USER CODE BEGIN 2 */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_SET);
+  ring_buf_init(&log_rb, log_rb_mem, sizeof(log_rb_mem));
   HAL_TIM_Base_Start_IT(&htim2);
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
-  //HAL_UART_Receive_IT(&huart2, &rx_byte, 1U);
-  ring_buf_init(&app_rx_rb, app_rx_storage, sizeof(app_rx_storage));
-  HAL_UART_Receive_DMA(&huart2, dma_rx_buf, DMA_RX_SIZE);
+  HAL_TIM_Base_Start(&htim5);
+
+  i2c_scan();
+
+  (void)mpu6050_init(&hi2c1);
+  (void)bmp280_init(&hi2c1, bmp_addr);
+  sd_ok = sd_mount_and_open();
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
-
   {
-	  /*
-	  // 1. Ask DMA hardware where it is writing right now
-	  size_t dma_head = DMA_RX_SIZE - __HAL_DMA_GET_COUNTER(huart2.hdmarx);
-	  while (dma_rx_tail != dma_head)
-	  {
-	      (void)ring_buf_push(&app_rx_rb, dma_rx_buf[dma_rx_tail]);
-	      dma_rx_tail = (dma_rx_tail + 1U) % DMA_RX_SIZE;
-	  }
+      uint32_t now = HAL_GetTick();
 
-	  // 2. If TX DMA is idle, pop up to 256 bytes and send them back
-	  if (huart2.gState == HAL_UART_STATE_READY)
-	  {
-	      size_t n = 0U;
-	      while (n < sizeof(tx_buf) && ring_buf_pop(&app_rx_rb, &tx_buf[n]))
-	      {
-	          n++;
-	      }
-	      if (n > 0U)
-	      {
-	          HAL_UART_Transmit_DMA(&huart2, tx_buf, (uint16_t)n);
-	      }
-	  }
-	  */
-	  //const uint8_t msg[] = "hello\r\n";
-	  //HAL_UART_Transmit(&huart2, msg, sizeof(msg) - 1U, 100U);
-	  //HAL_Delay(1000);
+      /* LED state machine: slow blink=idle, solid=logging, fast blink=SD error */
+      if (!sd_ok) {
+          if ((now - last_led_ms) >= 100U) {
+              last_led_ms = now;
+              HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
+          }
+          if ((now - last_mount_retry_ms) >= 2000U) {
+              last_mount_retry_ms = now;
+              sd_ok = sd_mount_and_open();
+          }
+      } else if (!logging) {
+          if ((now - last_led_ms) >= 500U) {
+              last_led_ms = now;
+              HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
+          }
+      } else {
+          HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_SET);
+      }
 
-	  static cmd_state_t state = CMD_IDLE;
-	  static char line_buf[64];
-	  static size_t line_len = 0U;
+      if (baro_due) {
+          baro_due = 0U;
+          (void)bmp280_read(&hi2c1, bmp_addr, &last_baro);
+      }
 
-	  /* 1. Drain DMA RX into ring buffer */
-	  size_t dma_head = DMA_RX_SIZE - __HAL_DMA_GET_COUNTER(huart2.hdmarx);
-	  while (dma_rx_tail != dma_head) {
-	      (void)ring_buf_push(&app_rx_rb, dma_rx_buf[dma_rx_tail]);
-	      dma_rx_tail = (dma_rx_tail + 1U) % DMA_RX_SIZE;
-	  }
+      if (logging && imu_due) {
+          imu_due = 0U;
+          uint32_t ts_us = __HAL_TIM_GET_COUNTER(&htim5);
+          uint32_t flags = 0U;
+          imu_data_t imu = {0};
 
-	  /* 2. Feed each byte into IDLE / READING / DONE state machine */
-	  uint8_t ch = 0U;
-	  while (ring_buf_pop(&app_rx_rb, &ch)) {
-	      total_rx_bytes++;
+          if (mpu6050_read(&hi2c1, &imu) != IMU_OK) flags |= 1U;
 
-	      if (state == CMD_IDLE) {
-	          if (ch != '\r' && ch != '\n') {
-	              line_len = 0U;
-	              line_buf[line_len++] = (char)ch;
-	              state = CMD_READING;
-	          }
-	      } else if (state == CMD_READING) {
-	          if (ch == '\r' || ch == '\n') {
-	              line_buf[line_len] = '\0'; /* Always null-terminate (STR31-C) */
-	              state = CMD_DONE;
-	          } else if (line_len < (sizeof(line_buf) - 1U)) {
-	              line_buf[line_len++] = (char)ch;
-	          }
-	      }
+          int len = snprintf(uart_reply, sizeof(uart_reply),
+                             "%lu.%03lu,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%lu\r\n",
+                             (unsigned long)(ts_us / 1000U), (unsigned long)(ts_us % 1000U),
+                             (long)imu.ax_mg, (long)imu.ay_mg, (long)imu.az_mg,
+                             (long)imu.gx_mdps, (long)imu.gy_mdps, (long)imu.gz_mdps,
+                             (long)last_baro.press_pa, (long)last_baro.temp_c_x100, (long)last_baro.alt_cm,
+                             (unsigned long)flags);
+          if (len > 0) {
+              for (int i = 0; i < len; i++) {
+                  if (!ring_buf_push(&log_rb, (uint8_t)uart_reply[i])) {
+                      drop_count++;
+                      break;
+                  }
+              }
+          }
+      }
 
-	      if (state == CMD_DONE) {
-	          dispatch_cmd(line_buf);
-	          line_len = 0U;
-	          state = CMD_IDLE;
-	      }
-	  }
+      /* Flush 512-byte sector whenever enough bytes are queued */
+      size_t avail = (log_rb.head >= log_rb.tail)
+                     ? (log_rb.head - log_rb.tail)
+                     : (log_rb.size - log_rb.tail + log_rb.head);
+      if (sd_ok && avail >= SECTOR_SIZE) {
+          for (size_t i = 0U; i < SECTOR_SIZE; i++) {
+              (void)ring_buf_pop(&log_rb, &sector_buf[i]);
+          }
+          UINT bw = 0U;
+          if (f_write(&log_file, sector_buf, SECTOR_SIZE, &bw) != FR_OK || bw != SECTOR_SIZE) {
+              sd_ok = 0U;
+              (void)f_close(&log_file);
+          }
+      }
+
+      if (sd_ok && sync_due) {
+          sync_due = 0U;
+          if (f_sync(&log_file) != FR_OK) {
+              sd_ok = 0U;
+              (void)f_close(&log_file);
+          }
+      }
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -328,6 +352,78 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+}
+
+/**
+  * @brief I2C1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_I2C1_Init(void)
+{
+
+  /* USER CODE BEGIN I2C1_Init 0 */
+
+  /* USER CODE END I2C1_Init 0 */
+
+  /* USER CODE BEGIN I2C1_Init 1 */
+
+  /* USER CODE END I2C1_Init 1 */
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.ClockSpeed = 100000;
+  hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
+  hi2c1.Init.OwnAddress1 = 0;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2 = 0;
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN I2C1_Init 2 */
+
+  /* USER CODE END I2C1_Init 2 */
+
+}
+
+/**
+  * @brief SPI2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_SPI2_Init(void)
+{
+
+  /* USER CODE BEGIN SPI2_Init 0 */
+
+  /* USER CODE END SPI2_Init 0 */
+
+  /* USER CODE BEGIN SPI2_Init 1 */
+
+  /* USER CODE END SPI2_Init 1 */
+  /* SPI2 parameter configuration*/
+  hspi2.Instance = SPI2;
+  hspi2.Init.Mode = SPI_MODE_MASTER;
+  hspi2.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi2.Init.DataSize = SPI_DATASIZE_8BIT;
+  hspi2.Init.CLKPolarity = SPI_POLARITY_LOW;
+  hspi2.Init.CLKPhase = SPI_PHASE_1EDGE;
+  hspi2.Init.NSS = SPI_NSS_SOFT;
+  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_128;
+  hspi2.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  hspi2.Init.TIMode = SPI_TIMODE_DISABLE;
+  hspi2.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+  hspi2.Init.CRCPolynomial = 10;
+  if (HAL_SPI_Init(&hspi2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN SPI2_Init 2 */
+
+  /* USER CODE END SPI2_Init 2 */
+
 }
 
 /**
@@ -425,6 +521,51 @@ static void MX_TIM3_Init(void)
 }
 
 /**
+  * @brief TIM5 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM5_Init(void)
+{
+
+  /* USER CODE BEGIN TIM5_Init 0 */
+
+  /* USER CODE END TIM5_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM5_Init 1 */
+
+  /* USER CODE END TIM5_Init 1 */
+  htim5.Instance = TIM5;
+  htim5.Init.Prescaler = 83;
+  htim5.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim5.Init.Period = 4294967295;
+  htim5.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim5.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim5) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim5, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim5, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM5_Init 2 */
+
+  /* USER CODE END TIM5_Init 2 */
+
+}
+
+/**
   * @brief USART2 Initialization Function
   * @param None
   * @retval None
@@ -497,6 +638,9 @@ static void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOA, LD2_Pin|GPIO_PIN_7, GPIO_PIN_RESET);
 
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_RESET);
+
   /*Configure GPIO pin : PC13 */
   GPIO_InitStruct.Pin = GPIO_PIN_13;
   GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
@@ -509,6 +653,13 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PB12 */
+  GPIO_InitStruct.Pin = GPIO_PIN_12;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* EXTI interrupt init*/
   HAL_NVIC_SetPriority(EXTI15_10_IRQn, 0, 0);
@@ -530,7 +681,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
         if ((now - last_press_tick) >= 50U)
         {
             last_press_tick = now;
-            HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
+            logging ^= 1U;
         }
     }
 }
@@ -540,19 +691,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     if (htim->Instance == TIM2)
     {
         HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_7);
+        tick_ms++;
+        if ((tick_ms % imu_period_ms) == 0U) imu_due = 1U;
+        if ((tick_ms % 40U) == 0U)           baro_due = 1U;
+        if ((tick_ms % 1000U) == 0U)         sync_due = 1U;
     }
 }
-
-/*
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
-{
-    if (huart->Instance == USART2)
-    {
-        HAL_UART_Transmit(&huart2, &rx_byte, 1U, 10U);
-        HAL_UART_Receive_IT(&huart2, &rx_byte, 1U);
-    }
-}
-*/
 /* USER CODE END 4 */
 
 /**
