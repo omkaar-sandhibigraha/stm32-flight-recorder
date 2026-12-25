@@ -1,0 +1,25 @@
+# System Architecture — STM32 Flight Data Recorder (v1)
+
+```mermaid
+flowchart TD
+    BOOT["Power On / Reset"] --> INIT["HAL_Init + 84 MHz Clock + Peripherals"]
+    INIT --> MOUNT["Mount FAT32 SD (SPI2 + FatFs) & Read CONFIG.TXT"]
+    MOUNT --> LOOP["main() Super-Loop"]
+    TIM2["TIM2 ISR (1 kHz / 1 ms)"] -->|"10 ms: imu_due=1<br/>40 ms: baro_due=1<br/>1000 ms: sync_due=1"| LOOP
+    TIM5["TIM5 (32-bit, 1 µs free-running)"] -->|"timestamp"| LOOP
+    B1["B1 Button (PC13 EXTI, 50 ms debounce)"] -->|"toggle logging"| LOOP
+    LOOP -->|"imu_due"| MPU["MPU-6050 (I2C1 @ 0x68, 3 retries)"]
+    LOOP -->|"baro_due"| BMP["BMP280 (I2C1 @ 0x76, integer comp.)"]
+    MPU --> FMT["snprintf CSV row (integer units)"]
+    BMP --> FMT
+    FMT --> RB["4096 B SPSC Ring Buffer"]
+    RB -->|"avail >= 512 B"| FW["f_write() 512 B sector over SPI2"]
+    LOOP -->|"sync_due"| FS["f_sync() every 1 s"]
+    FW -.->|"FR_DISK_ERR"| REC["sd_ok=0, fast-blink LD2 (100 ms), retry f_mount every 2 s"]
+```
+
+## Bus & Pin Summary
+- **`I2C1` (100 kHz, shared):** `PB8` (`SCL`), `PB9` (`SDA`) → MPU-6050 (`0x68`) + BMP280 (`0x76`)
+- **`SPI2` (Prescaler 128 init, ~328 kHz):** `PB13` (`SCK`), `PB14` (`MISO`), `PB15` (`MOSI`), `PB12` (`CS`) → microSD FAT32 module (`SPI2` chosen to avoid conflict with `LD2` on `PA5`)
+- **Timers:** `TIM2` (1 kHz ISR heartbeat), `TIM5` (32-bit 1 µs timestamp counter)
+- **UI:** `PA5` (`LD2` status LED: slow blink=paused, solid=logging, fast blink=SD error), `PC13` (`B1` start/stop)
