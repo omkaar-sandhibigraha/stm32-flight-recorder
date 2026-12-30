@@ -59,13 +59,31 @@ def analyse(path, gap_thresh_ms=15.0, plot_out="docs/jitter_hist.png"):
 
     if plt is not None and plot_out:
         os.makedirs(os.path.dirname(plot_out) or ".", exist_ok=True)
-        plt.figure(figsize=(8, 4))
-        plt.hist(intervals, bins=50)
-        plt.xlabel("Sample interval (ms)")
-        plt.ylabel("Count")
-        plt.title(f"Timing Histogram ({os.path.basename(path)})")
-        plt.tight_layout()
-        plt.savefig(plot_out)
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4))
+
+        # Left panel: zoomed 0-30 ms with 0.5 ms bins (shows 10 ms target + 19-20 ms stall)
+        ax1.hist(intervals, bins=[i * 0.5 for i in range(61)], edgecolor="white", linewidth=0.3)
+        ax1.axvline(10.0, color="tab:green", linestyle="--", linewidth=1.2, label="10 ms target")
+        ax1.axvline(gap_thresh_ms, color="tab:red", linestyle="--", linewidth=1.2, label=f"{gap_thresh_ms:.0f} ms gap thresh")
+        ax1.set_xlim(0, 30)
+        ax1.set_xlabel("Sample interval (ms)")
+        ax1.set_ylabel("Sample count")
+        ax1.set_title("Zoomed (0–30 ms, 0.5 ms bins)")
+        ax1.legend(fontsize=8)
+        ax1.grid(axis="y", alpha=0.3)
+
+        # Right panel: full range with log Y-axis (reveals rare 30-179 ms SD stalls)
+        ax2.hist(intervals, bins=60, edgecolor="white", linewidth=0.3)
+        ax2.set_yscale("log")
+        ax2.set_xlabel("Sample interval (ms)")
+        ax2.set_ylabel("Sample count (log scale)")
+        ax2.set_title(f"Full Range (max {mx:.1f} ms, log scale)")
+        ax2.grid(axis="y", which="both", alpha=0.3)
+
+        fig.suptitle(f"Timing Histogram ({os.path.basename(path)})")
+        fig.tight_layout()
+        fig.savefig(plot_out, dpi=150)
+        plt.close(fig)
         print(f"Saved histogram -> {plot_out}")
 
 
