@@ -2,7 +2,7 @@
 
 A bare-metal, fault-tolerant **Flight Data Recorder** built on the **STM32 NUCLEO-F401RE** that logs **MPU-6050** (6-axis IMU) and **BMP280** (pressure, temperature, altitude) data with microsecond **`TIM5`** timestamps to a **FAT32 microSD card** over `SPI2` using FatFs. Designed to avoid dynamic allocation, keep ISRs minimal, detect sensor/SD faults without hanging, and bound power-cut data loss to ≤ 1 second via periodic `f_sync()`.
 
-- **Demo Video (2 min):** `<paste unlisted YouTube link before tagging v1.0>`
+- **Demo Video (2 min):** [Watch on YouTube](https://youtu.be/-2qp_QZl92g)
 - **Docs:** [Requirements](docs/requirements.md) · [Architecture](docs/architecture.md) · [Failure Table](docs/failure_table.md) · [DMA Mapping](docs/dma_mapping.md)
 
 ## Measured Results (`v1` — Bare-Metal Super-Loop)
