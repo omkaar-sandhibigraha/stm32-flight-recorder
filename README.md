@@ -2,7 +2,7 @@
 
 A bare-metal, fault-tolerant **Flight Data Recorder** built on the **STM32 NUCLEO-F401RE** that logs **MPU-6050** (6-axis IMU) and **BMP280** (pressure, temperature, altitude) data with microsecond **`TIM5`** timestamps to a **FAT32 microSD card** over `SPI2` using FatFs. Designed to avoid dynamic allocation, keep ISRs minimal, detect sensor/SD faults without hanging, and bound power-cut data loss to ≤ 1 second via periodic `f_sync()`.
 
-- **Demo Video (2 min):** [Watch on YouTube](https://youtu.be/-2qp_QZl92g)
+- **Demo Video:** [Watch on YouTube](https://youtu.be/-2qp_QZl92g)
 - **Docs:** [Requirements](docs/requirements.md) · [Architecture](docs/architecture.md) · [Failure Table](docs/failure_table.md) · [DMA Mapping](docs/dma_mapping.md)
 
 ## Measured Results (`v1` — Bare-Metal Super-Loop)
@@ -46,6 +46,14 @@ A bare-metal, fault-tolerant **Flight Data Recorder** built on the **STM32 NUCLE
 | **microSD SPI Module** | `VCC` / `GND` / `SCK` / `MISO` / `MOSI` / `CS` | `5V`* / `GND` / `PB13` / `PB14` / `PB15` / `PB12` | `SPI2` (`CN10`); *`3V3` if no `AMS1117` regulator |
 | **Status LED / Button** | On-board `LD2` / `B1` | `PA5` / `PC13` | Slow blink=paused, solid=logging, fast blink=SD error |
 
+### Hardware Setup Photos
+
+| Full Running Rig (`LD2` Solid Green) | Logic Analyzer Tapped on `I2C1` |
+| :---: | :---: |
+| ![Full Hardware Setup](docs/hardware/hardware_setup.jpg) | ![Logic Analyzer Setup](docs/hardware/logic_analyzer_setup.jpg) |
+| **MPU-6050 & BMP280 (`I2C1` Breadboard)** | **microSD SPI Module (`SPI2`, 3.3 V Regulator)** |
+| ![MPU-6050 and BMP280 Close-Up](docs/hardware/sensors_closeup.jpg) | ![microSD Module Close-Up](docs/hardware/microsd_module.jpg) |
+
 ## Repository Contents
 
 | Path | Description |
@@ -57,7 +65,7 @@ A bare-metal, fault-tolerant **Flight Data Recorder** built on the **STM32 NUCLE
 | `tools/analyse_log.py` | Computes sample rate, mean/std/max interval, gap counts (`> 15 ms`), and plots `docs/jitter_hist.png` (`matplotlib`) |
 | `tools/serial_stress.py` | 100 KB macOS serial echo stress script from the earlier UART DMA milestone (`75ff8f3`) |
 | `tests/` | Host PC unit tests (`test_ring_buf.c`, `test_parse_pwm.c` from `75ff8f3`) and synthetic CSV (`synth.csv`) |
-| `docs/` | Requirements, Mermaid architecture diagram, failure table, DMA mapping, and verification plots/captures |
+| `docs/` | Requirements, Mermaid architecture diagram, failure table, DMA mapping, verification plots/captures, and `hardware/` photos |
 
 ## Build, Run & Analyse
 1. Open **STM32CubeIDE** → `File -> Open Projects from File System...` → select `firmware/`.
